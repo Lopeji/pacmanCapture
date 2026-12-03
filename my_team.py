@@ -82,6 +82,13 @@ class EvaluationConfig:
     end_race = 0
     race_load = 0
     rush_counter = 0
+    emerg_ext = 6# two invaders after a bite (defended < ext_food) -> both defend, if: 1 we are a ghost at home,
+                        # 2 none of our capsules is left, 3 both invaders carry food, 4 = 1 and 3
+    ext_food = 20
+    ext_cap = 9# emerg_ext=6: only while no visible invader is within this of one of our capsules
+    ext_until = 600     # emerg_ext=5: only within this many game moves from the start
+    team_bank = 0       # 1: bank when our two carried loads together reach the winning total
+    rush_defend = 0     # 1: once the opponents double-rushed before any capsule, two invaders -> both defend
     open_rush = 0
     cutoff = 0          # >0: a ghost defender holds the exit of an invader carrying >= cutoff
     cutoff_slack = 0    # we may arrive this many steps after the invader could
@@ -501,7 +508,8 @@ class TeamCoordinator:
         self.capsule_seen = self.capsule_seen or any(state.get_agent_state(i).scared_timer > 0 for i in range(state.get_num_agents()))
         if len(invaders) >= 2 and not self.capsule_seen:
             self.opponent_rush = True  # Public roles, before capsules alter behavior.
-        emergency = len(invaders) > 1 and (score > 0 or len(defended) < self.config.emergency_food)
+        emergency = len(invaders) > 1 and (score > 0 or len(defended) < self.config.emergency_food
+                                           or (self.config.rush_defend and self.opponent_rush))
         if self.config.dynamic and (invaders or self.incidents):
             goals = [state.get_agent_position(i) for i in invaders if state.get_agent_position(i) is not None]
             goals += [p for p, _ in self.incidents[-2:]]
@@ -550,6 +558,20 @@ class TeamCoordinator:
         # Any of our active ghosts with an invader in reach engages it, whatever its role.
         if self.config.opp_kill > 0 and not me.is_pacman and me.scared_timer == 0 and                 me.num_carrying == 0 and near_invader <= self.config.opp_kill:
             return 'DEFEND'
+        if (not emergency and self.config.emerg_ext and len(invaders) > 1
+                and len(defended) < self.config.ext_food):
+            ext = self.config.emerg_ext
+            ghost_ok = not me.is_pacman
+            caps_ok = not agent.get_capsules_you_are_defending(state)
+            carry_ok = all(state.get_agent_state(i).num_carrying > 0 for i in invaders)
+            emergency = ((ext == 1 and ghost_ok) or (ext == 2 and caps_ok) or (ext == 3 and carry_ok)
+                         or (ext == 4 and ghost_ok and carry_ok)
+                         or (ext == 5 and first - now < self.config.ext_until))
+            if ext == 6:
+                own_caps = agent.get_capsules_you_are_defending(state)
+                inv_pos = [state.get_agent_position(i) for i in invaders if state.get_agent_position(i) is not None]
+                emergency = not any(self.map.distance(nearest_point(p), c) <= self.config.ext_cap
+                                    for p in inv_pos for c in own_caps)
         if emergency or safe_end:
             if not safe_end and me.scared_timer > self.config.scared_attack_timer and near_invader > self.config.scared_attack_dist:
                 return 'ATTACK'
@@ -1134,6 +1156,10 @@ class TargetSelector:
         returned = sum(state.get_agent_state(i).num_returned for i in agent.team.indices)
         # The engine's early-win threshold is total initial food / 2 - 2.
         win_load = agent.food_to_win - returned
+        if cfg.team_bank and carry:
+            mate_state = state.get_agent_state(teammate)
+            if mate_state.is_pacman and carry + mate_state.num_carrying >= win_load:
+                win_load = carry   # together we hold the win: both head home
         bank = carry and (carry >= load_limit or turns <= home_steps + 4 or
                           carry >= win_load or len(food) <= 2 or
                           (nearest_ghost <= cfg.bank_ghost_dist and carry >= cfg.bank_ghost_carry) or
