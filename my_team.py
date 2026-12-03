@@ -18,6 +18,8 @@ from contest.util import nearest_point
 
 INF = 100000
 _STRICT = os.environ.get('PAC_STRICT') == '1'   # local tests only
+_DEBUG_MODES = os.environ.get('PAC_MODES')   # local tests only: file that logs mode changes
+_DEATH_LOG = os.environ.get('PAC_DEATHLOG')   # local tests only: file that logs the context of our deaths
 VECTORS = ((Directions.NORTH, (0, 1)), (Directions.SOUTH, (0, -1)),
            (Directions.EAST, (1, 0)), (Directions.WEST, (-1, 0)))
 
@@ -81,6 +83,30 @@ class EvaluationConfig:
     race_load = 0
     rush_counter = 0
     open_rush = 0
+    cutoff = 0          # >0: a ghost defender holds the exit of an invader carrying >= cutoff
+    cutoff_slack = 0    # we may arrive this many steps after the invader could
+    cutoff_close = 2    # visible invader this close: plain interception instead
+    cutoff_exits = 4    # nearest exits of the invader considered
+    tie_turns = 0       # >0: with the score level and fewer own turns left than this, play as if behind
+    lane_split = 0.0    # >0: while both attack, penalty for food in the teammate's half (top/bottom)
+    defend_recall = 0   # 1: a pacman given the DEFEND role while carrying food banks instead of harvesting
+    trap_hidden = 0.0   # >0: dead-end check also counts out-of-sight defenders (belief mass that reaches the exit in time)
+    trap_carry = 0.0    # dead-end penalty grows by this per carried pellet
+    trap_bank = 0       # >0: carrying at least this many inside a pocket whose exit may be cut -> bank now
+    trap_doom = 0.0     # >0: tactical search scores 'pacman in a pocket, defender nearer the exit' as near-death
+    # --- v3: safe carrying (solved escape duel, route verification) ---
+    duel_filter = 0     # 1: carrying vs a lone awake guard in sight, never step out of a solved ('held') escape
+    duel_bank = 0       # 1: when the planned step would lose the held escape, bank along the quickest forced escape
+                        # 2: same, but then latch RETURN_HOME (bank all the way)
+    duel_carry = 1      # minimum load for duel_filter
+    duel_bank_carry = 1 # minimum load for duel_bank
+    duel_scared = 2     # a guard scared for at most this many moves counts as awake
+    verify = 1# 1: replay the route to each of the best targets against chasing visible guards
+    verify_radius = 7   # verification runs when an awake guard is visible within this maze distance
+    verify_targets = 6  # targets tried, best utility first
+    verify_bank = 1     # carrying and no target survives: bank along a surviving door route
+    verify_duel = 1     # route ends exposed: require the solved escape to hold vs every chaser square
+    verify_carry = 2# minimum load for verification to change the target
 
     def __init__(self, **options):
         for name in ('tracking', 'risk', 'tactics', 'dynamic', 'capsules', 'advanced_capsules', 'power_team', 'capsule_rush'):
@@ -261,6 +287,84 @@ class MapAnalyzer:
                    key=lambda a: self.distance(self.actions[p][a], goal))
 
 
+class EscapeDuel:
+    """Raider-versus-one-guard pursuit game on the enemy half, solved backwards once per map.
+
+    A position is (square of our pacman, square of one enemy ghost, side to move), both on
+    the enemy half. The ghost never leaves its half. Our pacman is safe once it steps onto
+    our half or onto an enemy capsule (the engine removes the capsule and scares the ghost
+    before it checks for a catch), and caught when both share a square. Food, sight and the
+    second enemy are ignored. Positions are solved by backward induction from the safe
+    exits with a FIFO queue, so the stored number is the length in plies of the quickest
+    forced escape (0 = the guard can force a catch or stall forever).
+    """
+    def __init__(self, amap, capsules):
+        cells = sorted(p for p in amap.nodes if not amap.is_home(p))
+        index = {p: k for k, p in enumerate(cells)}
+        n = len(cells)
+        self.index, self.n = index, n
+        self.capsules = frozenset(c for c in capsules if c in index)
+        moves = [[k] + [index[q] for q in amap.graph[p] if q in index] for k, p in enumerate(cells)]
+        caps = set(index[c] for c in self.capsules)
+        exits = [any(amap.is_home(q) for q in amap.graph[p]) or any(index.get(q) in caps for q in amap.graph[p])
+                 for p in cells]
+        size = n * n
+        pac = [0] * size        # pacman to move
+        ghost = [0] * size      # ghost to move
+        left = [0] * size       # ghost replies not yet known to lose (ghost to move)
+        queue = deque()
+        for p in range(n):
+            row = p * n
+            for g in range(n):
+                if p in moves[g]:
+                    left[row + g] = -1          # the ghost catches us right away
+                else:
+                    left[row + g] = len(moves[g])
+                if p != g and exits[p]:
+                    pac[row + g] = 1
+                    queue.append(row + g)        # pacman-to-move entries are < size
+        while queue:
+            key = queue.popleft()
+            if key < size:
+                plies = pac[key] + 1
+                p, g = divmod(key, n)
+                row = p * n
+                for g0 in moves[g]:
+                    k = row + g0
+                    if left[k] > 0:
+                        left[k] -= 1
+                        if left[k] == 0:
+                            ghost[k] = plies
+                            queue.append(size + k)
+            else:
+                key -= size
+                plies = ghost[key] + 1
+                p, g = divmod(key, n)
+                for p0 in moves[p]:
+                    if p0 != g:
+                        k = p0 * n + g
+                        if not pac[k]:
+                            pac[k] = plies
+                            queue.append(k)
+        self.pac, self.ghost = pac, ghost
+
+    def pacman_to_move(self, p, g):
+        """Plies to a forced escape with us to move (0: not forced)."""
+        a, b = self.index.get(p), self.index.get(g)
+        if a is None or b is None:
+            return 1 if b is None else 0
+        return self.pac[a * self.n + b]
+
+    def after_step(self, q, g, amap):
+        """Plies to a forced escape after we stepped onto q, ghost on g to move (0: not forced)."""
+        if amap.is_home(q) or q in self.capsules:
+            return 1
+        a, b = self.index.get(q), self.index.get(g)
+        if a is None or b is None:
+            return 1 if b is None else 0
+        return self.ghost[a * self.n + b]
+
+
 class OpponentTracker:
     """Sparse probabilistic grid filter with exact turn counts and legal sensors."""
     def __init__(self, graph, opponents, state):
@@ -347,6 +451,7 @@ class TeamCoordinator:
         self.opponent_rush = False
         self.capsule_seen = False
         self.initial_capsules = None
+        self.duels = {}
 
     def initialize(self, state, red, opponents):
         # The official runner can reuse agent objects for several games.
@@ -363,6 +468,23 @@ class TeamCoordinator:
             self.capsule_seen = False
             self.initial_capsules = len(state.get_capsules())
             self.first_clock = state.data.timeleft
+            self.duels = {}
+            try:
+                enemy_caps = tuple(sorted(c for c in state.get_capsules() if not self.map.is_home(c)))
+                n = sum(1 for p in self.map.nodes if not self.map.is_home(p))
+                if n <= 700:
+                    self.duels[enemy_caps] = EscapeDuel(self.map, enemy_caps)
+                    if enemy_caps:
+                        self.duels[()] = EscapeDuel(self.map, ())
+            except Exception:
+                if _STRICT:
+                    raise
+                self.duels = {}
+
+    def duel(self, state):
+        """Solved escape table for the enemy capsules still on the board (none -> pessimistic table)."""
+        caps = tuple(sorted(c for c in state.get_capsules() if not self.map.is_home(c)))
+        return self.duels.get(caps) or self.duels.get(())
 
     def update(self, agent, state):
         now = state.data.timeleft
@@ -402,6 +524,8 @@ class TeamCoordinator:
         # of a match simply because the first small deposit succeeded.
         safe_end = score > 0 and now < self.config.endgame_moves
         desperate = score < 0 and turns < self.config.desperate_turns
+        if self.config.tie_turns > 0 and score == 0 and turns < self.config.tie_turns:
+            desperate = True   # a tie is worth 1, a win 3: push for the win late in a level game
         me = state.get_agent_state(agent.index)
         near_invader = min((self.map.distance(me.get_position(), state.get_agent_position(i))
                             for i in invaders if state.get_agent_position(i) is not None), default=INF)
@@ -531,16 +655,28 @@ class ThreatEstimator:
         self.cache[key] = value
         return value
 
-    def trap_risk(self, target, travel):
+    def trap_risk(self, target, travel, carry=0):
         gate = self.map.trap_gate.get(target)
         if gate is None or not self.config.risk:
             return 0.0
+        cfg = self.config
         exit_time = travel + self.map.distance(target, gate)
         danger = min((self.map.distance(q, gate) for _, q, timer in self.visible
                       if not self.map.is_home(q) and timer <= exit_time + 2), default=INF)
+        stake = 9 + min(20, self.map.trap_depth.get(target, 0) * 1.6) + cfg.trap_carry * carry
         if danger <= exit_time + 1:
             # Caps inside a pocket can rescue us; target selection handles them.
-            return 9 + min(20, self.map.trap_depth.get(target, 0) * 1.6)
+            return stake
+        if cfg.trap_hidden > 0:
+            # Defenders out of sight: probability that one reaches the pocket exit before we are out.
+            p = 0.0
+            for _, belief, timer in self.hidden:
+                if timer > exit_time + 2:
+                    continue
+                p += sum(prob for q, prob in belief.items()
+                         if not self.map.is_home(q) and self.map.distance(q, gate) <= exit_time + 1)
+            if p > 0:
+                return cfg.trap_hidden * min(1.0, p) * stake + 0.06 * self.map.trap_depth.get(target, 0)
         return 0.06 * self.map.trap_depth.get(target, 0)
 
 
@@ -548,9 +684,21 @@ class PathPlanner:
     """One risk-weighted Dijkstra per decision supplies paths to every candidate."""
     def __init__(self, graph):
         self.map = graph
+        self.parent = {}
+
+    def path(self, target):
+        """Squares of the last planned route from its origin to target (origin excluded)."""
+        out = []
+        while target is not None and self.parent.get(target) is not None:
+            out.append(target)
+            target = self.parent[target]
+        out.reverse()
+        return out
 
     def routes(self, origin, threat, carry, defend=False):
         costs, length, first = {origin: 0.0}, {origin: 0}, {origin: Directions.STOP}
+        parent = {origin: None}
+        self.parent = parent
         queue = [(0.0, origin)]
         caution = threat.config.risk_weight * (1 + min(carry, 12) / 10.0)
         while queue:
@@ -565,6 +713,7 @@ class PathPlanner:
                 new = cost + 1 + penalty
                 if new < costs.get(q, INF):
                     costs[q], length[q] = new, eta
+                    parent[q] = p
                     first[q] = action if p == origin else first[p]
                     heappush(queue, (new, q))
         return costs, length, first
@@ -975,6 +1124,13 @@ class TargetSelector:
             load_limit = max(load_limit, min(14, 1 - score))
         teammate = next(i for i in agent.team.indices if i != agent.index)
         mate_intent = agent.team.intentions.get(teammate)
+        my_lane = None
+        if cfg.lane_split > 0 and mate_intent and state.data.timeleft >= mate_intent['clock'] - 12 \
+                and mate_intent['mode'] in ('COLLECT_FOOD', 'EXPLOIT', 'RAID', 'RETURN_HOME', 'SEEK_CAPSULE'):
+            mate_pos = state.get_agent_position(teammate)
+            if mate_pos is not None:
+                # Lower agent takes the bottom half, the upper one the top half (ties by index).
+                my_lane = (pos[1], agent.index) < (mate_pos[1], teammate)
         returned = sum(state.get_agent_state(i).num_returned for i in agent.team.indices)
         # The engine's early-win threshold is total initial food / 2 - 2.
         win_load = agent.food_to_win - returned
@@ -990,10 +1146,17 @@ class TargetSelector:
                     bank = True
         if carry and agent.memory.mode == 'RETURN_HOME' and me.is_pacman:
             bank = True
+        if cfg.defend_recall and role == 'DEFEND' and carry and me.is_pacman:
+            bank = True   # the team wants us home: cash in on the way instead of harvesting on
+        if cfg.trap_bank and carry >= cfg.trap_bank and me.is_pacman and pos in graph.trap_gate \
+                and threat.trap_risk(pos, 0, carry) >= 9:
+            bank = True   # inside a cave whose exit a defender may reach first: get out with the load
+
         if bank:
             mode, target = 'RETURN_HOME', home
         else:
             best, target = -INF, None
+            ranked = []
             for f in food:
                 d = lengths.get(f, INF)
                 if d >= INF or turns <= d + graph.home_distance.get(f, INF) + 2:
@@ -1001,7 +1164,7 @@ class TargetSelector:
                 density = sum(1 / (1 + graph.distance(f, q)) for q in food if graph.distance(f, q) <= 5)
                 utility = (self.config.cluster_reward * density - costs.get(f, INF)
                            - self.config.return_cost * graph.home_distance.get(f, INF)
-                           - threat.trap_risk(f, d) - (self.power.expiry_penalty(state, f, d, threat) if self.config.capsule_rush and self.agent.team.opponent_rush else 0))
+                           - threat.trap_risk(f, d, carry) - (self.power.expiry_penalty(state, f, d, threat) if self.config.capsule_rush and self.agent.team.opponent_rush else 0))
                 if role == 'RAID':
                     utility -= 1.2 * max(0, graph.home_distance.get(f, 0) - 5)
                 if mate_intent and state.data.timeleft >= mate_intent['clock'] - 12 and mate_intent['mode'] in ('COLLECT_FOOD', 'EXPLOIT', 'RAID'):
@@ -1009,11 +1172,18 @@ class TargetSelector:
                     utility -= max(0, 7 - distance) * 1.4
                     if distance == 0:
                         utility -= 12
+                if my_lane is not None and ((f[1] < graph.height / 2.0) != my_lane):
+                    utility -= cfg.lane_split
                 if f == agent.memory.target:
                     utility += self.config.target_commitment
+                ranked.append((utility, f))
                 if utility > best:
                     best, target = utility, f
             mode = 'EXPLOIT' if any(t > 8 for _, _, t in threat.visible) else 'COLLECT_FOOD'
+            if cfg.verify and target is not None and carry >= cfg.verify_carry:
+                checked = self.verified(state, pos, threat, routes, ranked, carry)
+                if checked is not None:
+                    mode, target = checked
             if target is None:
                 target, mode = home, 'RETURN_HOME' if carry else 'PATROL'
         # A capsule is an investment in survival/harvesting, not an automatic
@@ -1066,6 +1236,86 @@ class TargetSelector:
             mode, target = self.power.select(state, pos, threat, routes, mode, target, food)
         return mode, target
 
+    def chasers(self, threat, limit=5):
+        """Visible enemy ghosts on their own half that are awake or wake within `limit` moves."""
+        return [(q, timer) for _, q, timer in threat.visible if not self.map.is_home(q) and timer <= limit]
+
+    def survive(self, path, guards, capsules, duel):
+        """Replay our path against guards that always step closer (all ties kept).
+
+        True: reaches our half or a capsule, or ends where the solved escape holds against
+        every square a guard may hold; False: an awake guard can share our square.
+        """
+        graph = self.map
+        sets = [({q}, timer) for q, timer in guards]
+        for k, p in enumerate(path, 1):
+            if graph.is_home(p) or p in capsules:
+                return True
+            moved = []
+            for squares, timer in sets:
+                awake = timer < k
+                if awake and p in squares:
+                    return False
+                reach = set()
+                for s in squares:
+                    options = [s] + [r for r in graph.graph[s] if not graph.is_home(r)]
+                    near = min(graph.distance(r, p) for r in options)
+                    reach.update(r for r in options if graph.distance(r, p) == near)
+                if len(reach) > 12:
+                    reach = set(sorted(reach, key=lambda r: (graph.distance(r, p), r))[:12])
+                if awake and p in reach:
+                    return False
+                moved.append((reach, timer))
+            sets = moved
+        if not path:
+            return None
+        end = path[-1]
+        if duel is None or not self.config.verify_duel:
+            return None
+        for squares, timer in sets:
+            if timer <= len(path) + 2 and not all(duel.pacman_to_move(end, s) for s in squares):
+                return False
+        return True
+
+    def home_path(self, start):
+        """Shortest walk from start to our half (descending the border distance)."""
+        graph, path, p = self.map, [], start
+        for _ in range(200):
+            if graph.is_home(p):
+                return path
+            p = min(graph.graph[p], key=lambda q: (graph.home_distance.get(q, INF), q))
+            path.append(p)
+        return path
+
+    def verified(self, state, pos, threat, routes, ranked, carry):
+        """Best target whose route survives chasing guards; bank or keep the plan otherwise."""
+        cfg, graph = self.config, self.map
+        me = state.get_agent_state(self.agent.index)
+        if not me.is_pacman and graph.home_distance.get(pos, INF) > 2:
+            return None
+        guards = [(q, t) for q, t in self.chasers(threat) if graph.distance(pos, q) <= cfg.verify_radius]
+        if not any(t <= cfg.duel_scared for _, t in guards):
+            return None
+        duel = self.agent.team.duel(state)
+        capsules = frozenset(c for c in self.agent.get_capsules(state) if not graph.is_home(c))
+        planner = self.agent.planner
+        ranked = sorted(ranked, key=lambda item: (-item[0], item[1]))[:cfg.verify_targets]
+        for _, f in ranked:
+            path = planner.path(f)
+            ok = self.survive(path, guards, capsules, duel)
+            if ok is None:
+                ok = self.survive(path + self.home_path(f), guards, capsules, None)
+            if ok:
+                return ('EXPLOIT' if any(t > 8 for _, _, t in threat.visible) else 'COLLECT_FOOD'), f
+        if carry and cfg.verify_bank:
+            doors = sorted(graph.border, key=lambda b: (routes[0].get(b, INF), b))[:6]
+            for b in doors:
+                if routes[0].get(b, INF) >= INF:
+                    continue
+                if self.survive(planner.path(b), guards, capsules, None):
+                    return 'RETURN_HOME', b
+        return None
+
     def defense(self, state, pos, threat, routes):
         agent, graph = self.agent, self.map
         costs, _, _ = routes
@@ -1109,6 +1359,10 @@ class TargetSelector:
                                   and mate_intent.get('target') == cap)
                     if not mate_guard:
                         return 'GUARD_CAPSULE', cap, i
+        if self.config.cutoff > 0 and me.scared_timer == 0 and not me.is_pacman:
+            plan = self.cutoff_plan(state, pos, mate_intent)
+            if plan is not None:
+                return plan
         if visible:
             def priority(item):
                 i, enemy = item
@@ -1205,6 +1459,40 @@ class TargetSelector:
         target = min(candidates, key=lambda p: (patrol_cost(p), p), default=pos)
         return 'PATROL', target, None
 
+    def cutoff_plan(self, state, pos, mate_intent):
+        """Hold the way home of a heavily loaded invader instead of trailing its last sighting."""
+        agent, graph, cfg = self.agent, self.map, self.config
+        loaded = []
+        for i in agent.get_opponents(state):
+            enemy = state.get_agent_state(i)
+            if not enemy.is_pacman or enemy.num_carrying < cfg.cutoff:
+                continue
+            seen = state.get_agent_position(i)
+            p = seen
+            if p is None and cfg.tracking:
+                belief = agent.team.tracker.beliefs.get(i, {})
+                if belief:
+                    p = max(belief, key=belief.get)
+            if p is None and agent.team.incidents:
+                p = agent.team.incidents[-1][0]
+            if p is None:
+                continue
+            p = nearest_point(p)
+            if seen is not None and graph.distance(pos, p) <= cfg.cutoff_close:
+                continue
+            loaded.append((-enemy.num_carrying, i, p))
+        if not loaded:
+            return None
+        mate_exit = mate_intent.get('target') if mate_intent and mate_intent.get('mode') == 'CUTOFF' else None
+        for _, i, p in sorted(loaded):
+            exits = sorted(graph.border, key=lambda b: (graph.distance(p, b), b))[:cfg.cutoff_exits]
+            for b in exits:
+                if b == mate_exit:
+                    continue
+                if graph.distance(pos, b) <= graph.distance(p, b) + cfg.cutoff_slack:
+                    return 'CUTOFF', b, i
+        return None
+
 
 class TacticalController:
     """Bounded adversarial position search in the verified cyclic turn order.
@@ -1222,7 +1510,7 @@ class TacticalController:
         if intended not in legal:
             intended = min(legal, key=lambda a: self.map.distance(self.map.actions.get(pos, {}).get(a, pos), goal))
         me = state.get_agent_state(self.agent.index)
-        if mode in ('INTERCEPT', 'GUARD_CAPSULE') and not me.is_pacman and me.scared_timer == 0:
+        if mode in ('INTERCEPT', 'GUARD_CAPSULE', 'CUTOFF') and not me.is_pacman and me.scared_timer == 0:
             for action in legal:
                 q = self.map.actions.get(pos, {}).get(action, pos)
                 if any(q == enemy_pos and self.map.is_home(enemy_pos)
@@ -1272,7 +1560,12 @@ class TacticalController:
                     result -= 22 / (dist + 0.6)
                     gate = self.map.trap_gate.get(p)
                     if gate is not None and self.map.distance(q, gate) <= self.map.distance(p, gate) + 1:
-                        result -= 12 + self.map.trap_depth.get(p, 0) * 3
+                        if self.config.trap_doom > 0 and not any(self.map.trap_gate.get(c) == gate for c in caps):
+                            # The defender holds the only exit and no capsule inside can save us:
+                            # this is a delayed capture, not an escape (beyond the search horizon).
+                            result -= self.config.trap_doom * (600 + 60 * carry)
+                        else:
+                            result -= 12 + self.map.trap_depth.get(p, 0) * 3
                 elif self.map.is_home(p) and self.map.is_home(q):
                     if timer:
                         result -= 20 / (dist + 0.6)
@@ -1290,7 +1583,7 @@ class TacticalController:
                 return memo[key]
             best = -INF
             choices = list(self.map.graph[p]) + [p]
-            if mode in ('PATROL', 'INTERCEPT', 'INVESTIGATE', 'SHADOW', 'GUARD_CAPSULE') and self.map.is_home(p):
+            if mode in ('PATROL', 'INTERCEPT', 'INVESTIGATE', 'SHADOW', 'GUARD_CAPSULE', 'CUTOFF') and self.map.is_home(p):
                 choices = [q for q in choices if self.map.is_home(q)]
             for q in choices:
                 result = our_move(q, enemies, timer, depth, caps, gained, banked)
@@ -1385,7 +1678,7 @@ class TacticalController:
         choices = []
         for a in legal:
             q = self.map.actions.get(pos, {}).get(a, pos)
-            if mode in ('PATROL', 'INTERCEPT', 'INVESTIGATE', 'SHADOW', 'GUARD_CAPSULE') and self.map.is_home(pos) and not self.map.is_home(q):
+            if mode in ('PATROL', 'INTERCEPT', 'INVESTIGATE', 'SHADOW', 'GUARD_CAPSULE', 'CUTOFF') and self.map.is_home(pos) and not self.map.is_home(q):
                 continue
             score = (self.map.distance(q, goal) + 2.0 * history.count(q)
                      + 5 * threat.risk(q, 1) + (1 if a == Directions.STOP else 0))
@@ -1419,6 +1712,74 @@ class StrategicAgent(CaptureAgent):
 
     def get_maze_distance(self, pos1, pos2):
         return self.map.distance(pos1, pos2)
+
+    def lone_guard(self, state):
+        """Square of the only visible awake enemy ghost on its own half (None if zero or two)."""
+        guards = []
+        for i in self.get_opponents(state):
+            enemy = state.get_agent_state(i)
+            q = enemy.get_position()
+            if q is None or enemy.is_pacman:
+                continue
+            q = nearest_point(q)
+            if not self.map.is_home(q) and enemy.scared_timer <= self.team.config.duel_scared:
+                guards.append(q)
+        return guards[0] if len(guards) == 1 else None
+
+    def duel_step(self, state, pos, action, mode, target, legal, routes):
+        """Keep a solved ('held') escape against a lone guard while carrying food."""
+        cfg = self.team.config
+        carry = state.get_agent_state(self.index).num_carrying
+        use_filter = cfg.duel_filter and carry >= cfg.duel_carry
+        use_bank = cfg.duel_bank and carry >= cfg.duel_bank_carry
+        if not (use_filter or use_bank):
+            return action, mode, target
+        guard = self.lone_guard(state)
+        duel = self.team.duel(state) if guard is not None else None
+        if duel is None or not duel.pacman_to_move(pos, guard):
+            return action, mode, target
+        steps = self.map.actions[pos]
+
+        def plies(a):
+            return duel.after_step(steps.get(a, pos), guard, self.map)
+        if plies(action):
+            return action, mode, target
+        held = [a for a in legal if plies(a)]
+        if not held:
+            return action, mode, target
+        if use_bank:
+            home = self.selector.return_target(routes[0])
+            best = min(held, key=lambda a: (plies(a), self.map.distance(steps.get(a, pos), home), a))
+            return best, ('RETURN_HOME' if cfg.duel_bank == 2 else 'DUEL_BANK'), home
+        best = min(held, key=lambda a: (self.map.distance(steps.get(a, pos), target), plies(a), a))
+        return best, mode, target
+
+    def log_context(self, state, pos, me, mode, target):
+        """Local diagnostics only (PAC_DEATHLOG): context of the turns before each of our deaths."""
+        ring = getattr(self, '_ring', None)
+        if ring is None:
+            ring = self._ring = deque(maxlen=8)
+        last = self.memory.last_position
+        if last is not None and pos == self.start and self.map.distance(pos, last) > 2 and ring:
+            lost = ring[-1][2]
+            if lost >= 1:
+                with open(_DEATH_LOG, 'a') as out:
+                    out.write('DEATH a%d red=%s lost=%d\n' % (self.index, self.red, lost))
+                    for row in ring:
+                        out.write('   %s\n' % (row,))
+            ring.clear()
+        guards = []
+        for i in self.get_opponents(state):
+            e = state.get_agent_state(i)
+            q = e.get_position()
+            if q is not None and not e.is_pacman:
+                guards.append((nearest_point(q), e.scared_timer))
+        duel = self.team.duel(state)
+        held = None
+        if me.is_pacman and duel is not None and len([g for g, t in guards if t <= 2]) == 1:
+            g = [g for g, t in guards if t <= 2][0]
+            held = duel.pacman_to_move(pos, g)
+        ring.append((state.data.timeleft, pos, me.num_carrying, mode, target, guards, held))
 
     def choose_action(self, game_state):
         # Never let an exception forfeit the game (the tournament runs with -c).
@@ -1504,9 +1865,18 @@ class StrategicAgent(CaptureAgent):
             mode, target = 'SEEK_CAPSULE', self.map.actions[pos].get(action, pos)
         else:
             action = self.tactics.choose(game_state, pos, target, mode, threat, routes, legal)
+            cfg = self.team.config
+            if (cfg.duel_filter or cfg.duel_bank) and me.is_pacman and action in legal:
+                action, mode, target = self.duel_step(game_state, pos, action, mode, target, legal, routes)
+        if _DEATH_LOG:
+            self.log_context(game_state, pos, me, mode, target)
         if action not in legal:
             self.metrics['fallbacks'] += 1
             action = Directions.STOP if Directions.STOP in legal else legal[0]
+        if _DEBUG_MODES and mode != self.memory.mode:
+            with open(_DEBUG_MODES, 'a') as log:
+                log.write('MODE t=%d a%d %s->%s target=%s\n' % (
+                    game_state.data.timeleft, self.index, self.memory.mode, mode, target))
         self.memory.mode, self.memory.target = mode, target
         self.memory.history.append(pos)
         self.memory.last_position, self.memory.last_carry = pos, me.num_carrying
